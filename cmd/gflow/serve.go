@@ -23,10 +23,10 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/spf13/cobra"
 	"github.com/kayiik/gflow/pkg/adapter"
 	"github.com/kayiik/gflow/pkg/application"
 	"github.com/kayiik/gflow/pkg/config"
+	"github.com/spf13/cobra"
 )
 
 const (

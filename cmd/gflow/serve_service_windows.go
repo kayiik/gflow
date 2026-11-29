@@ -16,9 +16,9 @@ import (
 	"time"
 	"unicode/utf16"
 
-	"github.com/spf13/cobra"
 	"github.com/kayiik/gflow/pkg/application"
 	"github.com/kayiik/gflow/pkg/config"
+	"github.com/spf13/cobra"
 	"golang.org/x/sys/windows"
 )
 
