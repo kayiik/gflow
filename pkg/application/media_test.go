@@ -24,9 +24,30 @@ type closeErrorBackend struct {
 	calls int
 }
 
+type closeUnblocksBackend struct {
+	immediateBackend
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
 func (b *closeErrorBackend) Close() error {
 	b.calls++
 	return b.err
+}
+
+func (b *closeUnblocksBackend) GenerateVideo(context.Context, application.VideoRequest) (application.VideoOutput, error) {
+	select {
+	case b.started <- struct{}{}:
+	default:
+	}
+	<-b.release
+	return application.VideoOutput{}, errors.New("backend closed")
+}
+
+func (b *closeUnblocksBackend) Close() error {
+	b.once.Do(func() { close(b.release) })
+	return nil
 }
 
 func (immediateBackend) GenerateImage(context.Context, application.ImageRequest) (application.ImageOutput, error) {
@@ -128,6 +149,26 @@ func TestMediaServiceCloseErrorIsDurable(t *testing.T) {
 	}
 	if backend.calls != 1 {
 		t.Fatalf("backend Close calls = %d, want 1", backend.calls)
+	}
+}
+
+func TestMediaServiceClosesBackendBeforeWaitingForWorker(t *testing.T) {
+	backend := &closeUnblocksBackend{started: make(chan struct{}, 1), release: make(chan struct{})}
+	service := application.NewMediaService(backend, 1)
+	if _, err := service.EnqueueVideo(context.Background(), application.VideoRequest{Prompt: "active"}); err != nil {
+		t.Fatal(err)
+	}
+	<-backend.started
+
+	done := make(chan error, 1)
+	go func() { done <- service.Close() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Close waited for a worker that its backend could have unblocked")
 	}
 }
 

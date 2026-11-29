@@ -10,8 +10,9 @@ import (
 	"syscall"
 )
 
-func configureProcessTree(cmd *exec.Cmd) {
+func configureProcessTree(cmd *exec.Cmd) error {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	return nil
 }
 
 func terminateProcessTree(_ context.Context, cmd *exec.Cmd) error {

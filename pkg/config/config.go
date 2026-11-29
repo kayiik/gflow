@@ -192,9 +192,9 @@ func (c *Config) RequireProjectID() (string, error) {
 // LoadConfig loads configuration from environment variables with defaults.
 // Generation project comes only from DEFAULT_PROJECT/FLOW_PROJECT_ID; there is
 // no tracked default. Local daemon tokens are loaded via LoadAuth.
-// Environment variables are stripped of gflow-private secrets before use.
+// Environment variables take precedence over persisted local credentials.
 func LoadConfig() *Config {
-	env := util.ChildEnv()
+	env := os.Environ()
 	envMap := make(map[string]string)
 	for _, e := range env {
 		if i := strings.IndexByte(e, '='); i >= 0 {

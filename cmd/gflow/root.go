@@ -22,6 +22,14 @@ var rootCmd = &cobra.Command{
 	Long: `gflow is an extensible CLI and MCP server for AI image, video, audio, and chat generation.
 Capabilities are fulfilled out-of-process by installed provider adapters.`,
 	Version: fmt.Sprintf("%s (commit: %s, built: %s)", version, commit, date),
+	// Execute prints the error exactly once; cobra must not print it too.
+	SilenceErrors: true,
+	// Flags and positional args are validated before this hook runs, so
+	// misuse still shows usage, while runtime failures (provider errors,
+	// timeouts) print only the error.
+	PersistentPreRun: func(cmd *cobra.Command, args []string) {
+		cmd.SilenceUsage = true
+	},
 }
 
 func init() {
