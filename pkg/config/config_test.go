@@ -34,3 +34,16 @@ func TestRequireProjectID(t *testing.T) {
 		t.Fatalf("missing project must fail with guidance")
 	}
 }
+
+func TestLoadConfigReadsLocalTokensFromEnvironment(t *testing.T) {
+	t.Setenv("FLOW_API_TOKEN", "api-token-from-environment")
+	t.Setenv("FLOW_BRIDGE_TOKEN", "bridge-token-from-environment")
+
+	cfg := LoadConfig()
+	if cfg.APIToken != "api-token-from-environment" {
+		t.Fatalf("APIToken = %q, want environment token", cfg.APIToken)
+	}
+	if cfg.BridgeToken != "bridge-token-from-environment" {
+		t.Fatalf("BridgeToken = %q, want environment token", cfg.BridgeToken)
+	}
+}

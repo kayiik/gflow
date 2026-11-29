@@ -19,6 +19,9 @@ func isSecretEnvVar(name string) bool {
 	if strings.HasPrefix(upper, "GFLOW_") && strings.HasSuffix(upper, "_TOKEN") {
 		return true
 	}
+	if upper == "FLOW_API_TOKEN" || upper == "FLOW_BRIDGE_TOKEN" {
+		return true
+	}
 	return false
 }
 

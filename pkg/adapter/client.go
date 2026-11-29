@@ -65,6 +65,7 @@ type Client struct {
 	mu        sync.Mutex
 	nextID    uint64
 	closed    bool
+	shutdown  bool
 	waitErr   error
 	waitDone  chan struct{}
 	closeOnce sync.Once
@@ -95,7 +96,9 @@ func Start(ctx context.Context, cfg Config) (*Client, error) {
 	}
 
 	cmd := exec.Command(cfg.Command, cfg.Args...)
-	configureProcessTree(cmd)
+	if err := configureProcessTree(cmd); err != nil {
+		return nil, fmt.Errorf("configure adapter process tree: %w", err)
+	}
 	cmd.Env = util.ChildEnv()
 	for _, e := range cfg.Env {
 		if key := envKey(e); !isBlockedEnvVar(key) {
@@ -127,13 +130,16 @@ func Start(ctx context.Context, cfg Config) (*Client, error) {
 		supervisorStop: make(chan struct{}), startConfig: cfg,
 	}
 	c.callGate <- struct{}{}
-	go func() {
+	waitDone := c.waitDone
+	go func(done chan struct{}) {
 		err := cmd.Wait()
 		c.mu.Lock()
-		c.waitErr = err
+		if c.waitDone == done {
+			c.waitErr = err
+		}
 		c.mu.Unlock()
-		close(c.waitDone)
-	}()
+		close(done)
+	}(waitDone)
 	go c.supervise()
 
 	var descriptor Descriptor
@@ -169,13 +175,17 @@ func (c *Client) supervise() {
 	var windowStart time.Time
 
 	for {
-		<-c.waitDone
+		c.mu.Lock()
+		waitDone := c.waitDone
+		c.mu.Unlock()
+		<-waitDone
 
 		c.mu.Lock()
-		if c.closed {
+		if c.closed || c.waitDone != waitDone {
 			c.mu.Unlock()
 			return
 		}
+		c.closed = true
 		c.mu.Unlock()
 
 		now := time.Now()
@@ -200,16 +210,117 @@ func (c *Client) supervise() {
 			backoff *= 2
 		}
 
-		if err := c.restart(); err != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		err := func() error {
+			if err := c.acquireCallGate(ctx); err != nil {
+				return err
+			}
+			defer c.releaseCallGate()
+			c.mu.Lock()
+			if c.shutdown || c.waitDone != waitDone {
+				c.mu.Unlock()
+				return ErrClosed
+			}
+			c.mu.Unlock()
+			return c.restartAndInitializeLocked(ctx)
+		}()
+		cancel()
+		if err != nil {
 			return
 		}
 	}
 }
 
-func (c *Client) restart() error {
+// Restart launches and initializes a new adapter process after a canceled call
+// terminated the previous one. Explicitly closed clients cannot be restarted.
+func (c *Client) Restart(ctx context.Context) error {
+	if err := c.acquireCallGate(ctx); err != nil {
+		return err
+	}
+	defer c.releaseCallGate()
+
+	c.mu.Lock()
+	if c.shutdown {
+		c.mu.Unlock()
+		return ErrClosed
+	}
+	if !c.closed {
+		c.mu.Unlock()
+		return nil
+	}
+	waitDone := c.waitDone
+	c.mu.Unlock()
+
+	select {
+	case <-waitDone:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	if err := c.restartAndInitializeLocked(ctx); err != nil {
+		return err
+	}
+	go c.supervise()
+	return nil
+}
+
+func (c *Client) restartAndInitializeLocked(ctx context.Context) error {
+	c.mu.Lock()
+	if c.shutdown {
+		c.mu.Unlock()
+		return ErrClosed
+	}
+	expectedProvider := c.descriptor.ProviderID
+	c.mu.Unlock()
+
+	if err := c.restartTransport(); err != nil {
+		c.markClosed()
+		return err
+	}
+	c.mu.Lock()
+	if c.shutdown {
+		c.mu.Unlock()
+		_ = c.terminate()
+		return ErrClosed
+	}
+	c.closed = false
+	c.mu.Unlock()
+	var descriptor Descriptor
+	if err := c.callLocked(ctx, MethodInitialize, initializeParams{ProtocolVersion: ProtocolVersion, CoreVersion: c.startConfig.CoreVersion}, &descriptor); err != nil {
+		_ = c.terminate()
+		return fmt.Errorf("initialize restarted adapter: %w", err)
+	}
+	if err := validateDescriptor(descriptor); err != nil {
+		_ = c.terminate()
+		return err
+	}
+	if expectedProvider != "" && descriptor.ProviderID != expectedProvider {
+		_ = c.terminate()
+		return fmt.Errorf("restarted adapter provider ID %q does not match %q", descriptor.ProviderID, expectedProvider)
+	}
+	c.mu.Lock()
+	c.descriptor = descriptor
+	c.mu.Unlock()
+	return nil
+}
+
+func (c *Client) markClosed() {
+	c.mu.Lock()
+	c.closed = true
+	c.mu.Unlock()
+}
+
+func (c *Client) restartTransport() error {
+	c.mu.Lock()
+	shuttingDown := c.shutdown
+	c.mu.Unlock()
+	if shuttingDown {
+		return ErrClosed
+	}
 	cfg := c.startConfig
 	cmd := exec.Command(cfg.Command, cfg.Args...)
-	configureProcessTree(cmd)
+	if err := configureProcessTree(cmd); err != nil {
+		return fmt.Errorf("configure adapter process tree: %w", err)
+	}
 	cmd.Env = util.ChildEnv()
 	for _, e := range cfg.Env {
 		if key := envKey(e); !isBlockedEnvVar(key) {
@@ -230,43 +341,61 @@ func (c *Client) restart() error {
 		_ = stdin.Close()
 		return fmt.Errorf("adapter stdout: %w", err)
 	}
-	if err := cmd.Start(); err != nil {
+	c.mu.Lock()
+	if c.shutdown {
+		c.mu.Unlock()
 		_ = stdin.Close()
+		_ = stdout.Close()
+		return ErrClosed
+	}
+	if err := cmd.Start(); err != nil {
+		c.mu.Unlock()
+		_ = stdin.Close()
+		_ = stdout.Close()
 		return fmt.Errorf("start adapter: %w", err)
 	}
-
-	c.mu.Lock()
-	_ = c.stdin.Close()
-	_ = c.stdoutPipe.Close()
+	oldStdin := c.stdin
+	oldStdout := c.stdoutPipe
 	c.cmd = cmd
 	c.stdin = stdin
 	c.stdoutPipe = stdout
 	c.stdout = bufio.NewReaderSize(stdout, c.maxMessage+1)
 	c.waitDone = make(chan struct{})
+	c.waitErr = nil
 	c.mu.Unlock()
+	_ = oldStdin.Close()
+	_ = oldStdout.Close()
 
-	go func() {
+	waitDone := c.waitDone
+	go func(done chan struct{}) {
 		err := cmd.Wait()
 		c.mu.Lock()
-		c.waitErr = err
+		if c.waitDone == done {
+			c.waitErr = err
+		}
 		c.mu.Unlock()
-		close(c.waitDone)
-	}()
+		close(done)
+	}(waitDone)
 
 	return nil
 }
 
 // Descriptor returns the application provider descriptor negotiated at startup.
 func (c *Client) Descriptor() application.Descriptor {
+	c.mu.Lock()
+	descriptor := c.descriptor
+	c.mu.Unlock()
 	return application.Descriptor{
-		ID: application.ProviderID(c.descriptor.ProviderID), Name: c.descriptor.DisplayName,
-		Capabilities: append([]application.Capability(nil), c.descriptor.Capabilities...),
+		ID: application.ProviderID(descriptor.ProviderID), Name: descriptor.DisplayName,
+		Capabilities: append([]application.Capability(nil), descriptor.Capabilities...),
 	}
 }
 
 // AdapterDescriptor returns a defensive copy of the full negotiated descriptor.
 func (c *Client) AdapterDescriptor() Descriptor {
+	c.mu.Lock()
 	d := c.descriptor
+	c.mu.Unlock()
 	d.Capabilities = append([]application.Capability(nil), d.Capabilities...)
 	return d
 }
@@ -291,6 +420,13 @@ func (c *Client) GenerateImage(ctx context.Context, request application.ImageReq
 }
 
 func (c *Client) SubmitVideoOperation(ctx context.Context, request application.VideoRequest) (application.VideoOperation, error) {
+	return c.submitVideoOperation(ctx, ctx, request)
+}
+
+// submitVideoOperation dispatches only while dispatchCtx is live, but lets an
+// already-sent RPC finish under transportCtx so one canceled video job does
+// not terminate the shared adapter process.
+func (c *Client) submitVideoOperation(transportCtx, dispatchCtx context.Context, request application.VideoRequest) (application.VideoOperation, error) {
 	if err := c.require(application.CapabilityVideoSubmit); err != nil {
 		return application.VideoOperation{}, err
 	}
@@ -299,7 +435,7 @@ func (c *Client) SubmitVideoOperation(ctx context.Context, request application.V
 		Resolution: request.Resolution, Output: request.Output, Start: request.Start, End: request.End, Seed: request.Seed,
 	}
 	var result videoSubmitResult
-	if err := c.call(ctx, MethodSubmitVideo, params, &result); err != nil {
+	if err := c.callWithDispatchContext(transportCtx, dispatchCtx, MethodSubmitVideo, params, &result); err != nil {
 		return application.VideoOperation{}, err
 	}
 	if result.OperationID == "" {
@@ -309,6 +445,10 @@ func (c *Client) SubmitVideoOperation(ctx context.Context, request application.V
 }
 
 func (c *Client) PollVideoOperation(ctx context.Context, operationID string) (application.VideoOperation, error) {
+	return c.pollVideoOperation(ctx, ctx, operationID)
+}
+
+func (c *Client) pollVideoOperation(transportCtx, dispatchCtx context.Context, operationID string) (application.VideoOperation, error) {
 	if err := c.require(application.CapabilityVideoPoll); err != nil {
 		return application.VideoOperation{}, err
 	}
@@ -316,7 +456,7 @@ func (c *Client) PollVideoOperation(ctx context.Context, operationID string) (ap
 		return application.VideoOperation{}, fmt.Errorf("operation ID is required")
 	}
 	var result videoPollResult
-	if err := c.call(ctx, MethodPollVideo, videoPollParams{OperationID: operationID}, &result); err != nil {
+	if err := c.callWithDispatchContext(transportCtx, dispatchCtx, MethodPollVideo, videoPollParams{OperationID: operationID}, &result); err != nil {
 		return application.VideoOperation{}, err
 	}
 	if result.OperationID != operationID {
@@ -339,7 +479,7 @@ func (c *Client) Chat(ctx context.Context, request application.ChatRequest) (app
 		return application.ChatResult{}, err
 	}
 	var result chatResult
-	if err := c.call(ctx, MethodChat, chatParams{Prompt: request.Prompt}, &result); err != nil {
+	if err := c.call(ctx, MethodChat, chatParams{Prompt: request.Prompt, Model: request.Model}, &result); err != nil {
 		if isMethodNotFound(err) {
 			return application.ChatResult{}, fmt.Errorf("%w: %s (adapter declares capability but misses method)", ErrUnsupportedCapability, MethodChat)
 		}
@@ -476,12 +616,60 @@ func containsCode(msg string, code int) bool {
 }
 
 func (c *Client) call(ctx context.Context, method string, params, result any) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := c.acquireCallGate(ctx); err != nil {
+		return err
+	}
+	defer c.releaseCallGate()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return c.callLocked(ctx, method, params, result)
+}
+
+func (c *Client) callWithDispatchContext(transportCtx, dispatchCtx context.Context, method string, params, result any) error {
+	if err := dispatchCtx.Err(); err != nil {
+		return err
+	}
+	if err := transportCtx.Err(); err != nil {
+		return err
+	}
+	select {
+	case <-dispatchCtx.Done():
+		return dispatchCtx.Err()
+	case <-transportCtx.Done():
+		return transportCtx.Err()
+	case <-c.callGate:
+	}
+	defer c.releaseCallGate()
+	if err := dispatchCtx.Err(); err != nil {
+		return err
+	}
+	if err := transportCtx.Err(); err != nil {
+		return err
+	}
+	return c.callLocked(transportCtx, method, params, result)
+}
+
+func (c *Client) acquireCallGate(ctx context.Context) error {
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-c.callGate:
+		return nil
 	}
-	defer func() { c.callGate <- struct{}{} }()
+}
+
+func (c *Client) releaseCallGate() {
+	c.callGate <- struct{}{}
+}
+
+func (c *Client) callLocked(ctx context.Context, method string, params, result any) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
@@ -489,6 +677,8 @@ func (c *Client) call(ctx context.Context, method string, params, result any) er
 	}
 	c.nextID++
 	id := c.nextID
+	stdin := c.stdin
+	stdout := c.stdout
 	c.mu.Unlock()
 
 	payload, err := json.Marshal(request{JSONRPC: "2.0", ID: id, Method: method, Params: params})
@@ -498,7 +688,7 @@ func (c *Client) call(ctx context.Context, method string, params, result any) er
 	if len(payload) > c.maxMessage {
 		return fmt.Errorf("%w: request exceeds %d bytes", ErrProtocol, c.maxMessage)
 	}
-	if _, err := c.stdin.Write(append(payload, '\n')); err != nil {
+	if _, err := stdin.Write(append(payload, '\n')); err != nil {
 		return c.processError(err)
 	}
 
@@ -508,7 +698,7 @@ func (c *Client) call(ctx context.Context, method string, params, result any) er
 	}
 	read := make(chan readResult, 1)
 	go func() {
-		line, err := c.readLine()
+		line, err := c.readLine(stdout)
 		read <- readResult{line: line, err: err}
 	}()
 	var rr readResult
@@ -523,6 +713,9 @@ func (c *Client) call(ctx context.Context, method string, params, result any) er
 		return ctx.Err()
 	}
 	if rr.err != nil {
+		if errors.Is(rr.err, ErrProtocol) {
+			_ = c.terminate()
+		}
 		return c.processError(rr.err)
 	}
 
@@ -549,10 +742,9 @@ func (c *Client) call(ctx context.Context, method string, params, result any) er
 	return nil
 }
 
-func (c *Client) readLine() ([]byte, error) {
-	line, err := c.stdout.ReadSlice('\n')
+func (c *Client) readLine(stdout *bufio.Reader) ([]byte, error) {
+	line, err := stdout.ReadSlice('\n')
 	if err == bufio.ErrBufferFull || len(line) > c.maxMessage {
-		_ = c.terminate()
 		return nil, fmt.Errorf("%w: response exceeds %d bytes", ErrProtocol, c.maxMessage)
 	}
 	if err != nil {
@@ -569,8 +761,11 @@ func (c *Client) processError(cause error) error {
 	if errors.Is(cause, ErrProtocol) {
 		return cause
 	}
+	c.mu.Lock()
+	waitDone := c.waitDone
+	c.mu.Unlock()
 	select {
-	case <-c.waitDone:
+	case <-waitDone:
 		c.mu.Lock()
 		err := c.waitErr
 		c.mu.Unlock()
@@ -594,19 +789,24 @@ func (c *Client) Close() error {
 	c.closeOnce.Do(func() {
 		c.mu.Lock()
 		c.closed = true
+		c.shutdown = true
+		stdin := c.stdin
+		stdout := c.stdoutPipe
+		waitDone := c.waitDone
+		cmd := c.cmd
 		c.mu.Unlock()
 		select {
 		case c.supervisorStop <- struct{}{}:
 		default:
 		}
-		_ = c.stdin.Close()
-		_ = c.stdoutPipe.Close()
+		_ = stdin.Close()
+		_ = stdout.Close()
 		select {
-		case <-c.waitDone:
+		case <-waitDone:
 		case <-time.After(c.closeWait):
-			terminateErr := c.terminateProcessTree()
+			terminateErr := terminateProcessTreeFor(cmd, c.closeWait)
 			select {
-			case <-c.waitDone:
+			case <-waitDone:
 				c.setCloseErr(terminateErr)
 			case <-time.After(c.closeWait):
 				c.setCloseErr(errors.Join(terminateErr, ErrCloseTimeout))
@@ -648,21 +848,35 @@ func isBlockedEnvVar(key string) bool {
 func (c *Client) terminate() error {
 	c.mu.Lock()
 	c.closed = true
+	stdin := c.stdin
+	stdout := c.stdoutPipe
+	waitDone := c.waitDone
+	cmd := c.cmd
 	c.mu.Unlock()
-	_ = c.stdin.Close()
-	_ = c.stdoutPipe.Close()
+	_ = stdin.Close()
+	_ = stdout.Close()
 	select {
-	case <-c.waitDone:
+	case <-waitDone:
 		return nil
 	default:
-		return c.terminateProcessTree()
+		return terminateProcessTreeFor(cmd, c.closeWait)
 	}
 }
 
 func (c *Client) terminateProcessTree() error {
-	ctx, cancel := context.WithTimeout(context.Background(), c.closeWait)
+	c.mu.Lock()
+	cmd := c.cmd
+	c.mu.Unlock()
+	return terminateProcessTreeFor(cmd, c.closeWait)
+}
+
+func terminateProcessTreeFor(cmd *exec.Cmd, closeWait time.Duration) error {
+	if cmd == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), closeWait)
 	defer cancel()
-	return terminateProcessTreeFn(ctx, c.cmd)
+	return terminateProcessTreeFn(ctx, cmd)
 }
 
 func (c *Client) setCloseErr(err error) {

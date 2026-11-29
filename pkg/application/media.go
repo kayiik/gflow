@@ -267,13 +267,13 @@ func (s *MediaService) Close() error {
 		s.closed = true
 		s.mu.Unlock()
 		s.cancel()
-		s.wg.Wait()
 		if closer, ok := s.backend.(BackendCloser); ok {
 			err := closer.Close()
 			s.mu.Lock()
 			s.closeErr = err
 			s.mu.Unlock()
 		}
+		s.wg.Wait()
 	})
 	s.mu.RLock()
 	err := s.closeErr
@@ -299,7 +299,15 @@ func (s *MediaService) run() {
 			s.failQueued(ErrServiceClosed)
 			return
 		case id := <-s.queue:
+			if s.ctx.Err() != nil {
+				s.failQueued(ErrServiceClosed)
+				return
+			}
 			<-s.slots
+			if s.ctx.Err() != nil {
+				s.failQueued(ErrServiceClosed)
+				return
+			}
 			s.runJob(id)
 		}
 	}

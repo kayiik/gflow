@@ -101,6 +101,7 @@ type videoPollResult struct {
 
 type chatParams struct {
 	Prompt string `json:"prompt"`
+	Model  string `json:"model,omitempty"`
 }
 
 type chatResult struct {

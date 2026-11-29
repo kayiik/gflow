@@ -15,7 +15,8 @@ adapter-specific secrets may be supplied there.
 
 ## User Configuration
 
-Adapters are opt-in for `gflow image`, `gflow video`, and `gflow mcp` only.
+Adapters are opt-in for `gflow image`, `gflow video`, `gflow mcp`, and
+`gflow serve`.
 Select a non-built-in provider with `--provider` or `GFLOW_PROVIDER`, then set:
 
 - `GFLOW_ADAPTER_COMMAND`: required absolute executable path.
@@ -37,8 +38,8 @@ Never put secrets in `GFLOW_ADAPTER_ARGS_JSON`; command lines may be observable.
 There is no PATH scan, shell, auto-download, or implicit environment inheritance.
 The initialized `provider_id` must exactly match the selected provider. Adapter
 stdout is protocol-only and must never contain logs or banners; use stderr for
-diagnostics. `gflow serve` and its HTTP API intentionally do not support external
-adapters in protocol v1.
+diagnostics. `gflow serve` starts one selected adapter for its lifetime, so its
+HTTP requests use the same declared capabilities and serialized calls as the CLI.
 
 Stdout is reserved exclusively for one JSON-RPC message per line. Messages are
 bounded (1 MiB by default). Diagnostic output belongs on stderr, which is inherited
@@ -83,6 +84,8 @@ Only declared capabilities may be called. Version 1 defines these methods:
 | `image-generation` | `image.generate` | `{"assets":[...]}` |
 | `video-submit` | `video.submit` | `{"operation_id":"opaque"}` |
 | `video-poll` | `video.poll` | operation ID, status, optional assets/error |
+| `chat` | `chat.generate` | `{"text":"..."}` |
+| `audio` | `audio.generate` | `{"text":"...","assets":[...]}` |
 | `auth-status` | `auth.describe` | `{"ready":bool,"summary":"...","checks":[],"next_steps":[]}` |
 | `auth-login` | `auth.login` | same shape as `auth.describe` after login automation |
 
@@ -96,6 +99,7 @@ video assets have type `video`. Video status is one of `queued`, `running`,
 {"jsonrpc":"2.0","id":2,"method":"image.generate","params":{"prompt":"...","aspect":"landscape","count":1,"model":"...","reference":"...","reference_media_ids":[],"seed":42}}
 {"jsonrpc":"2.0","id":3,"method":"video.submit","params":{"prompt":"...","aspect":"landscape","duration":8,"model":"...","resolution":"720p","start":"...","end":"...","seed":42}}
 {"jsonrpc":"2.0","id":4,"method":"video.poll","params":{"operation_id":"opaque"}}
+{"jsonrpc":"2.0","id":5,"method":"chat.generate","params":{"prompt":"...","model":"..."}}
 ```
 
 A poll result has this shape:
@@ -144,13 +148,13 @@ completes; timeout or termination failures are returned and remain stable on lat
 stdio so blocked readers can return.
 
 On Unix, gflow starts the adapter in a new process group and sends `SIGKILL` to the
-group on forced termination. On Windows, the Go standard library has no Job Object
-API, so gflow invokes the absolute `%SystemRoot%\\System32\\taskkill.exe` path
-directly (never through a shell) with `/T /F`, then kills the direct process as a
-fallback. If `taskkill` is unavailable or cannot terminate the tree, the direct
-child is still killed and reaped, but descendants may survive. In every platform
-case, gflow proves and reports only that the direct child was waited and reaped;
-it does not claim every descendant exited.
+group on forced termination. On Windows, gflow places its adapter descendants in a
+kill-on-close Job Object before the first adapter starts. If the gflow host is
+force-terminated, closing the final job handle makes Windows terminate normal job
+members and their descendants. During ordinary adapter shutdown, gflow invokes the
+absolute system `taskkill.exe` path directly (never through a shell) with `/T /F`.
+If that tree termination cannot be confirmed, gflow reports the error rather than
+claiming a clean shutdown.
 
 Compatibility is exact for protocol version 1. Additive result fields may be
 ignored, but new methods, capabilities, or incompatible field changes require a

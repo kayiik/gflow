@@ -2,8 +2,10 @@ package adapter
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/kayiik/gflow/pkg/application"
@@ -12,7 +14,11 @@ import (
 	"github.com/kayiik/gflow/pkg/util"
 )
 
-const DefaultPollInterval = 2 * time.Second
+const (
+	DefaultPollInterval   = 2 * time.Second
+	videoRPCTimeout       = 30 * time.Second
+	adapterRestartTimeout = 30 * time.Second
+)
 
 // Backend adapts an external application provider to MediaCapabilities through
 // MediaService. It owns the adapter client and closes it with the worker.
@@ -23,6 +29,10 @@ type Backend struct {
 	output       string
 	pollInterval time.Duration
 	historyAdd   func(history.Entry) error
+	lifecycle    context.Context
+	cancel       context.CancelFunc
+	recoveryMu   sync.Mutex
+	recovering   bool
 }
 
 type BackendOption func(*Backend)
@@ -51,6 +61,7 @@ func NewBackend(client *Client, output string, options ...BackendOption) (*Backe
 	if err := registry.Register(client); err != nil {
 		return nil, err
 	}
+	lifecycle, cancel := context.WithCancel(context.Background())
 	backend := &Backend{
 		client:       client,
 		service:      application.NewService(registry),
@@ -58,6 +69,8 @@ func NewBackend(client *Client, output string, options ...BackendOption) (*Backe
 		output:       output,
 		pollInterval: DefaultPollInterval,
 		historyAdd:   history.Add,
+		lifecycle:    lifecycle,
+		cancel:       cancel,
 	}
 	for _, option := range options {
 		option(backend)
@@ -68,7 +81,7 @@ func NewBackend(client *Client, output string, options ...BackendOption) (*Backe
 func (b *Backend) GenerateImage(ctx context.Context, request application.ImageRequest) (application.ImageOutput, error) {
 	result, err := b.service.GenerateImage(ctx, b.provider, request)
 	if err != nil {
-		return application.ImageOutput{}, err
+		return application.ImageOutput{}, b.recoverAfterTimeout(err)
 	}
 	files, warnings := b.saveAssets(ctx, result.Assets, request.Output, "image", request.Prompt, request.Aspect, request.Model)
 	if len(files) == 0 {
@@ -79,13 +92,22 @@ func (b *Backend) GenerateImage(ctx context.Context, request application.ImageRe
 }
 
 func (b *Backend) GenerateVideo(ctx context.Context, request application.VideoRequest) (application.VideoOutput, error) {
-	operation, err := b.service.SubmitVideoOperation(ctx, b.provider, request)
-	if err != nil {
+	if err := ctx.Err(); err != nil {
 		return application.VideoOutput{}, err
 	}
+	operation, err := b.submitVideo(ctx, request)
+	if err != nil {
+		return application.VideoOutput{}, b.recoverAfterTimeout(err)
+	}
 	for {
-		operation, err = b.service.PollVideoOperation(ctx, b.provider, operation.ID)
+		if err := ctx.Err(); err != nil {
+			return application.VideoOutput{}, err
+		}
+		operation, err = b.pollVideo(ctx, operation.ID)
 		if err != nil {
+			return application.VideoOutput{}, b.recoverAfterTimeout(err)
+		}
+		if err := ctx.Err(); err != nil {
 			return application.VideoOutput{}, err
 		}
 		switch operation.Status {
@@ -118,13 +140,17 @@ func (b *Backend) UpsampleVideo(context.Context, application.UpsampleRequest) (a
 }
 
 func (b *Backend) Chat(ctx context.Context, request application.ChatRequest) (application.ChatResult, error) {
-	return b.service.Chat(ctx, b.provider, request)
+	result, err := b.service.Chat(ctx, b.provider, request)
+	if err != nil {
+		return application.ChatResult{}, b.recoverAfterTimeout(err)
+	}
+	return result, nil
 }
 
 func (b *Backend) GenerateAudio(ctx context.Context, request application.AudioRequest) (application.AudioResult, error) {
 	result, err := b.service.GenerateAudio(ctx, b.provider, request)
 	if err != nil {
-		return application.AudioResult{}, err
+		return application.AudioResult{}, b.recoverAfterTimeout(err)
 	}
 	var saved []application.Asset
 	var warnings []string
@@ -153,7 +179,84 @@ func (b *Backend) ProviderStatus(context.Context, int) (application.StatusOutput
 	}}, nil
 }
 
-func (b *Backend) Close() error { return b.client.Close() }
+func (b *Backend) Close() error {
+	b.cancel()
+	return b.client.Close()
+}
+
+func (b *Backend) recoverAfterTimeout(err error) error {
+	recoverable := errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, context.Canceled) ||
+		errors.Is(err, ErrClosed) ||
+		errors.Is(err, ErrProcessExited)
+	if !recoverable || b.lifecycle.Err() != nil {
+		return err
+	}
+	b.recoveryMu.Lock()
+	if b.recovering {
+		b.recoveryMu.Unlock()
+		return err
+	}
+	b.recovering = true
+	b.recoveryMu.Unlock()
+	go b.restartAdapter()
+	return err
+}
+
+func (b *Backend) restartAdapter() {
+	defer func() {
+		b.recoveryMu.Lock()
+		b.recovering = false
+		b.recoveryMu.Unlock()
+	}()
+	ctx, cancel := context.WithTimeout(b.lifecycle, adapterRestartTimeout)
+	defer cancel()
+	_ = b.client.Restart(ctx)
+}
+
+func (b *Backend) submitVideo(ctx context.Context, request application.VideoRequest) (application.VideoOperation, error) {
+	normalized, err := application.NormalizeVideoRequest(request)
+	if err != nil {
+		return application.VideoOperation{}, err
+	}
+	type result struct {
+		operation application.VideoOperation
+		err       error
+	}
+	resultCh := make(chan result, 1)
+	rpcCtx, cancel := context.WithTimeout(b.lifecycle, videoRPCTimeout)
+	go func() {
+		operation, err := b.client.submitVideoOperation(rpcCtx, ctx, normalized)
+		cancel()
+		resultCh <- result{operation: operation, err: err}
+	}()
+	select {
+	case result := <-resultCh:
+		return result.operation, result.err
+	case <-ctx.Done():
+		return application.VideoOperation{}, ctx.Err()
+	}
+}
+
+func (b *Backend) pollVideo(ctx context.Context, operationID string) (application.VideoOperation, error) {
+	type result struct {
+		operation application.VideoOperation
+		err       error
+	}
+	resultCh := make(chan result, 1)
+	rpcCtx, cancel := context.WithTimeout(b.lifecycle, videoRPCTimeout)
+	go func() {
+		operation, err := b.client.pollVideoOperation(rpcCtx, ctx, operationID)
+		cancel()
+		resultCh <- result{operation: operation, err: err}
+	}()
+	select {
+	case result := <-resultCh:
+		return result.operation, result.err
+	case <-ctx.Done():
+		return application.VideoOperation{}, ctx.Err()
+	}
+}
 
 func (b *Backend) saveAssets(ctx context.Context, assets []application.Asset, output, typ, prompt, aspect, model string) ([]string, []string) {
 	if output == "" {
