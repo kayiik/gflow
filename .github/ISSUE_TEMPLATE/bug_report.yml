@@ -1,0 +1,59 @@
+name: Bug report
+description: Report a bug in the gflow CLI, MCP server, HTTP API, or adapter protocol
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please redact any API keys, bearer tokens, or credentials before submitting.
+        For security vulnerabilities, use private reporting instead: see SECURITY.md.
+
+  - type: dropdown
+    id: surface
+    attributes:
+      label: Affected surface
+      options:
+        - CLI (image / video / audio / chat / status / login / history)
+        - MCP server (gflow mcp)
+        - HTTP API (gflow serve)
+        - Adapter protocol / lifecycle (pkg/adapter)
+        - Install / packaging
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: Exact command, flags, and adapter setup (with secrets redacted).
+      placeholder: |
+        1. Run `gflow ...`
+        2. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What you expected to happen.
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior and logs
+      description: Error output, exit code, or relevant stderr output (secrets redacted).
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, architecture, gflow version/commit, and adapter (if applicable).
+      placeholder: "e.g., Linux amd64, gflow v0.1.0, custom JSON-RPC adapter"
+    validations:
+      required: true
