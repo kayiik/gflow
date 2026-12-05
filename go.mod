@@ -1,6 +1,6 @@
 module github.com/kayiik/gflow
 
-go 1.26.6
+go 1.27.4
 
 require (
 	github.com/spf13/cobra v1.10.2

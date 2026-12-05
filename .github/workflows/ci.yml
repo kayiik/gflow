@@ -8,15 +8,19 @@ on:
     branches:
       - main
 
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: true
@@ -33,20 +37,30 @@ jobs:
       - name: Vet
         run: go vet ./...
 
-      - name: Run tests with race detector
-        run: go test -race ./...
+      - name: Verify test proof guard negative controls
+        run: go run scripts/verify_test_proof.go -self-test
+
+      - name: Run tests with race detector and non-zero proof
+        run: |
+          set -o pipefail
+          go test -race -json ./... | tee test-events.jsonl
+          go run scripts/verify_test_proof.go -min 100 -file test-events.jsonl
+
+      - name: Vulnerability scan (govulncheck)
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
 
       - name: Build verification
         run: go build ./...
 
   windows:
     runs-on: windows-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: true
@@ -54,17 +68,23 @@ jobs:
       - name: Vet
         run: go vet ./...
 
-      - name: Run Windows tests
-        run: go test ./...
+      - name: Run Windows tests with non-zero proof
+        shell: bash
+        run: |
+          set -o pipefail
+          go run scripts/verify_test_proof.go -self-test
+          go test -json ./... | tee test-events.jsonl
+          go run scripts/verify_test_proof.go -min 100 -file test-events.jsonl
 
   cross-compile:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: true
